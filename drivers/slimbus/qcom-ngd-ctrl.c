@@ -1841,7 +1841,6 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
 			/* Make sure the last dma xfer is finished */
 			mutex_lock(&ctrl->suspend_resume_lock);
-			mutex_lock(&ctrl->tx_lock);
 			/*
 			 * Mark capability_timeout to false here to handle
 			 * BAM IRQ's from clean state.
@@ -1856,7 +1855,6 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 			qcom_slim_ngd_exit_dma(ctrl);
 			ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 			SLIM_INFO(ctrl, "SLIM SSR down\n");
-			mutex_unlock(&ctrl->tx_lock);
 			mutex_unlock(&ctrl->suspend_resume_lock);
 		}
 
@@ -2264,6 +2262,7 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
 	struct qcom_slim_ngd *ngd = ctrl->ngd;
+	unsigned long flags;
 	int ret = 0;
 
 	SLIM_INFO(ctrl, "Slim runtime suspend\n");
@@ -2278,7 +2277,29 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 		mutex_unlock(&ctrl->suspend_resume_lock);
 		return 0;
 	}
+
+	/* Acquire tx_lock to prevent new messages during DMA exit */
+	if (!mutex_trylock(&ctrl->tx_lock)) {
+		mutex_unlock(&ctrl->suspend_resume_lock);
+		SLIM_INFO(ctrl, "TX in progress, deferring suspend\n");
+		return -EBUSY;
+	}
+
+	/* Check for pending TX DMA descriptors */
+	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+	if (ctrl->tx_head != ctrl->tx_tail) {
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+		mutex_unlock(&ctrl->tx_lock);
+		mutex_unlock(&ctrl->suspend_resume_lock);
+		SLIM_INFO(ctrl, "TX DMA pending (head:%d tail:%d), deferring suspend\n",
+			  ctrl->tx_head, ctrl->tx_tail);
+		return -EBUSY;
+	}
+	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+
 	qcom_slim_ngd_exit_dma(ctrl);
+
+	mutex_unlock(&ctrl->tx_lock);
 
 	qcom_slim_ngd_disable_irq(ctrl);
 	writel_relaxed(0x0, ngd->base + NGD_INT_EN);

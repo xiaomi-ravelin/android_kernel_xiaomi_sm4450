@@ -31,10 +31,10 @@ static struct {
 	struct socket *sock;
 	struct sockaddr_qrtr bcast_sq;
 	struct list_head lookups;
-	u32 lookup_count;
 	struct kthread_worker kworker;
 	struct kthread_work work;
 	struct task_struct *task;
+	u32 lookup_count;
 	void (*saved_data_ready)(struct sock *sk);
 	int local_node;
 } qrtr_ns;
@@ -461,10 +461,12 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
 
 		/* A server that cannot take it must not hide it from the rest */
 		ret = kernel_sendmsg(qrtr_ns.sock, &msg, &iv, 1, sizeof(pkt));
-		if (ret < 0 && ret != -ENODEV)
+		if (ret < 0 && ret != -ENODEV) {
 			pr_err_ratelimited("send bye failed: [0x%x:0x%x] 0x%x ret: %d\n",
 					   srv->service, srv->instance,
 					   srv->port, ret);
+			goto delete_node;
+		}
 	}
 
 	/* Ignore -ENODEV */
@@ -909,8 +911,8 @@ void qrtr_ns_remove(void)
 	write_unlock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
 
 	kthread_flush_worker(&qrtr_ns.kworker);
-	synchronize_net();
 	kthread_stop(qrtr_ns.task);
+	synchronize_net();
 
 	/* sock_release() expects the two references that were put during
 	 * qrtr_ns_init(). This function is only called during module remove,
